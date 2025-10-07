@@ -86,7 +86,7 @@ resource "aws_security_group" "agent" {
 }
 
 resource "aws_ecr_repository" "agent" {
-  name                 = "${local.project_slug}-agent"
+  name                 = var.ecr_repository_name
   image_tag_mutability = "MUTABLE"
   force_delete         = false
 
@@ -95,7 +95,7 @@ resource "aws_ecr_repository" "agent" {
   }
 
   encryption_configuration {
-    encryption_type = "KMS"
+    encryption_type = "AES256"
   }
 
   tags = local.base_tags
@@ -195,6 +195,60 @@ resource "aws_ssm_parameter" "postgres_password" {
   tags        = local.base_tags
 }
 
+resource "aws_ssm_parameter" "database_url" {
+  name        = "${local.normalized_ssm_base_path}/database/url"
+  description = "Database connection string for the crypto agent"
+  type        = "SecureString"
+  value       = var.database_url
+  overwrite   = true
+  tags        = local.base_tags
+}
+
+resource "aws_ssm_parameter" "aws_access_key_id" {
+  name        = "${local.normalized_ssm_base_path}/aws/access-key-id"
+  description = "AWS access key ID for the crypto agent"
+  type        = "SecureString"
+  value       = var.aws_access_key_id_parameter
+  overwrite   = true
+  tags        = local.base_tags
+}
+
+resource "aws_ssm_parameter" "aws_secret_access_key" {
+  name        = "${local.normalized_ssm_base_path}/aws/secret-access-key"
+  description = "AWS secret access key for the crypto agent"
+  type        = "SecureString"
+  value       = var.aws_secret_access_key_parameter
+  overwrite   = true
+  tags        = local.base_tags
+}
+
+resource "aws_ssm_parameter" "coingecko_api_key" {
+  name        = "${local.normalized_ssm_base_path}/coingecko/api-key"
+  description = "CoinGecko API key"
+  type        = "SecureString"
+  value       = var.coingecko_api_key
+  overwrite   = true
+  tags        = local.base_tags
+}
+
+resource "aws_ssm_parameter" "s3_bucket_name" {
+  name        = "${local.normalized_ssm_base_path}/s3/bucket-name"
+  description = "S3 bucket name used by the crypto agent"
+  type        = "String"
+  value       = var.s3_bucket_name
+  overwrite   = true
+  tags        = local.base_tags
+}
+
+resource "aws_ssm_parameter" "bedrock_model_id" {
+  name        = "${local.normalized_ssm_base_path}/bedrock/model-id"
+  description = "Bedrock model identifier"
+  type        = "String"
+  value       = var.bedrock_model_id
+  overwrite   = true
+  tags        = local.base_tags
+}
+
 resource "aws_iam_openid_connect_provider" "github" {
   url = "https://token.actions.githubusercontent.com"
   client_id_list = [
@@ -232,6 +286,11 @@ resource "aws_iam_role" "github_actions" {
 }
 
 locals {
+  parameter_store_arns = distinct([
+    "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/${var.project_name}/*",
+    "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/${local.normalized_ssm_base_path_no_slash}/*"
+  ])
+
   github_actions_policy = {
     Version = "2012-10-17"
     Statement = [
@@ -263,7 +322,7 @@ locals {
           "ssm:PutParameter",
           "ssm:AddTagsToResource"
         ]
-        Resource = "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/${var.project_name}/*"
+        Resource = local.parameter_store_arns
       },
       {
         Sid    = "SendCommand"
@@ -293,6 +352,21 @@ resource "aws_iam_role_policy" "github_actions" {
   name   = "${local.project_slug}-github-actions"
   role   = aws_iam_role.github_actions.id
   policy = jsonencode(local.github_actions_policy)
+}
+
+resource "aws_iam_role_policy_attachment" "github_actions_ecr_full_access" {
+  role       = aws_iam_role.github_actions.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryFullAccess"
+}
+
+resource "aws_iam_role_policy_attachment" "github_actions_ec2_full_access" {
+  role       = aws_iam_role.github_actions.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonEC2FullAccess"
+}
+
+resource "aws_iam_role_policy_attachment" "github_actions_cloudfront_full_access" {
+  role       = aws_iam_role.github_actions.name
+  policy_arn = "arn:aws:iam::aws:policy/CloudFrontFullAccess"
 }
 
 resource "aws_iam_role" "ec2" {
@@ -342,7 +416,7 @@ locals {
           "ssm:GetParameters",
           "ssm:GetParametersByPath"
         ]
-        Resource = "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/${var.project_name}/*"
+        Resource = local.parameter_store_arns
       }
     ]
   }
@@ -405,7 +479,7 @@ services:
     env_file:
       - .env
     ports:
-      - "80:${var.agent_container_port}"
+      - "8000:${var.agent_container_port}"
     environment:
       DATABASE_URL: postgres://$${POSTGRES_USER}:$${POSTGRES_PASSWORD}@db:5432/$${POSTGRES_DB}
       PGHOST: db
@@ -450,22 +524,24 @@ resource "aws_instance" "agent" {
   monitoring = true
 
   tags = merge(local.base_tags, {
-    Name = "${local.project_slug}-agent"
+    Name = "crypto-sentiment-agent"
   })
 
   key_name = var.ssh_key_name
 }
 
 resource "aws_cloudfront_distribution" "agent" {
-  enabled = true
-  comment = "CloudFront distribution for ${local.project_slug} agent"
+  enabled             = true
+  is_ipv6_enabled     = true
+  comment             = "CloudFront distribution for ${local.project_slug} agent"
+  default_root_object = "health"
 
   origin {
     domain_name = aws_instance.agent.public_dns
-    origin_id   = "${local.project_slug}-ec2-origin"
+    origin_id   = "crypto-agent-origin"
 
     custom_origin_config {
-      http_port              = 80
+      http_port              = 8000
       https_port             = 443
       origin_protocol_policy = "http-only"
       origin_ssl_protocols   = ["TLSv1.2"]
@@ -473,21 +549,21 @@ resource "aws_cloudfront_distribution" "agent" {
   }
 
   default_cache_behavior {
-    allowed_methods        = ["GET", "HEAD", "OPTIONS", "PUT", "PATCH", "POST", "DELETE"]
+    allowed_methods        = ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"]
     cached_methods         = ["GET", "HEAD"]
     compress               = true
-    default_ttl            = 0
-    max_ttl                = 0
+    default_ttl            = 3600
+    max_ttl                = 86400
     min_ttl                = 0
-    target_origin_id       = "${local.project_slug}-ec2-origin"
+    target_origin_id       = "crypto-agent-origin"
     viewer_protocol_policy = "redirect-to-https"
 
     forwarded_values {
-      headers      = ["*"]
+      headers      = ["Authorization", "CloudFront-Forwarded-Proto"]
       query_string = true
 
       cookies {
-        forward = "all"
+        forward = "none"
       }
     }
   }
